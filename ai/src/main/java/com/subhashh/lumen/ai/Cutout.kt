@@ -8,6 +8,7 @@ import android.util.Log
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.Environment
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -78,7 +79,7 @@ object Cutout {
     /** The last few photos' masks (every subject), so a hold after the outline doesn't run again. */
     private val masks = android.util.LruCache<String, FloatArray>(6)
 
-    private fun key(item: MediaRef) = "${item.id}@${item.modified}"
+    private fun key(item: MediaRef) = "${item.uri}@${item.modified}"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var releasing: Job? = null
 
@@ -121,21 +122,57 @@ object Cutout {
      * Cuts out the subject at ([x], [y]), fractions of the photo's width and height. Null when
      * there's no model, the photo can't be read, or no subject was found.
      */
-    suspend fun cut(context: Context, item: MediaRef, x: Float, y: Float): Result? = withContext(Dispatchers.Default) {
-        if (item.isVideo || !available(context)) return@withContext null
-        val photo = runCatching { MediaFrames.forReading(context, item, ReadSide) }.getOrNull() ?: return@withContext null
+    suspend fun cut(context: Context, item: MediaRef, x: Float, y: Float): Result? {
+        var rendered: Result? = null
         try {
-            val mask = (masks.get(key(item)) ?: masked(context, item, photo) ?: return@withContext null).copyOf()
-            if (!keepUnder(mask, x, y)) return@withContext null
-            compose(photo, mask)
-        } finally {
-            photo.recycle()
+            return withContext(Dispatchers.Default) {
+                if (item.isVideo || !available(context)) return@withContext null
+                val photo = runCatching { MediaFrames.forReading(context, item, ReadSide) }.getOrNull()
+                    ?: return@withContext null
+                try {
+                    val mask = (masks.get(key(item)) ?: masked(context, item, photo) ?: return@withContext null).copyOf()
+                    if (!keepUnder(mask, x, y)) return@withContext null
+                    compose(photo, mask).also { rendered = it }
+                } finally {
+                    photo.recycle()
+                }
+            }
+        } catch (e: CancellationException) {
+            // The caller can leave while withContext dispatches the finished result back.
+            rendered?.bitmap?.recycle()
+            throw e
         }
     }
 
+    /**
+     * Tests the visible, EXIF-oriented photo at normalized coordinates. Reads the same mask
+     * [cut] and [outline] use, without lifting a subject or selecting nearby components.
+     */
+    suspend fun hitsSubject(context: Context, item: MediaRef, x: Float, y: Float): Boolean =
+        withContext(Dispatchers.Default) {
+            if (item.isVideo || !available(context)) return@withContext false
+            val mask = maskForPhoto(context, item) ?: return@withContext false
+            subjectAt(mask, x, y)
+        }
+
     private suspend fun masked(context: Context, item: MediaRef, photo: Bitmap): FloatArray? =
-        lock.withLock { runCatching { mask(context, photo) }.onFailure { Log.w(Tag, "cutout failed", it) }.getOrNull() }
-            ?.also { masks.put(key(item), it) }
+        lock.withLock {
+            val key = key(item)
+            masks.get(key) ?: try {
+                mask(context, photo).also { masks.put(key, it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(Tag, "cutout failed", e)
+                null
+            }
+        }
+
+    private suspend fun maskForPhoto(context: Context, item: MediaRef): FloatArray? {
+        masks.get(key(item))?.let { return it }
+        val photo = runCatching { MediaFrames.forReading(context, item, CutoutModel.Side * 2) }.getOrNull() ?: return null
+        return try { masked(context, item, photo) } finally { photo.recycle() }
+    }
 
     /**
      * The outline of each subject in the photo, as lines to draw around them: points (x, y, x, y…)
@@ -145,11 +182,7 @@ object Cutout {
      */
     suspend fun outline(context: Context, item: MediaRef): List<FloatArray>? = withContext(Dispatchers.Default) {
         if (item.isVideo || !available(context)) return@withContext null
-        val mask = masks.get(key(item)) ?: run {
-            // The model's input size is all it needs: a much smaller read than a cutout's.
-            val photo = runCatching { MediaFrames.forReading(context, item, CutoutModel.Side * 2) }.getOrNull() ?: return@withContext null
-            try { masked(context, item, photo) } finally { photo.recycle() }
-        } ?: return@withContext null
+        val mask = maskForPhoto(context, item) ?: return@withContext null
         lines(mask).takeIf { it.isNotEmpty() }
     }
 
@@ -533,4 +566,11 @@ object Cutout {
         val bitmap = Bitmap.createBitmap(pixels, cw, ch, Bitmap.Config.ARGB_8888)
         return Result(bitmap, RectF(x0.toFloat() / w, y0.toFloat() / h, x1.toFloat() / w, y1.toFloat() / h))
     }
+}
+
+internal fun subjectAt(mask: FloatArray, x: Float, y: Float): Boolean {
+    if (x !in 0f..<1f || y !in 0f..<1f || mask.isEmpty()) return false
+    val side = kotlin.math.sqrt(mask.size.toDouble()).toInt()
+    if (side * side != mask.size) return false
+    return mask[(y * side).toInt() * side + (x * side).toInt()] > 0.5f
 }
