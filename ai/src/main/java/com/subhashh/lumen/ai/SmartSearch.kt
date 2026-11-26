@@ -67,7 +67,7 @@ object SmartSearch {
             val embedded = SystemClock.elapsedRealtime()
             val ranked = scored(all, q)
             val result = withFaces(context, all, query, ranked, cutoff(ranked))
-            Log.d(Tag, "“$query”: ${result.hits.size} hits; ready ${loaded - start} ms, text ${embedded - loaded} ms, " +
+            Log.d(Tag, "${result.hits.size} hits; ready ${loaded - start} ms, text ${embedded - loaded} ms, " +
                 "scan ${SystemClock.elapsedRealtime() - embedded} ms over ${all.size} vectors")
             result
         }
@@ -118,12 +118,12 @@ object SmartSearch {
             }.getOrDefault(emptySet())
             val others = matches.filter { hit -> byMedia[hit.mediaId].let { it == null || named in it } }
             val hits = aboutNamed(named.mediaIds + written, order, cutoff(order), others)
-            Log.d(Tag, "“$query” names ${named.name}: ${named.mediaIds.size} with their face, ${written.size} with their name in text")
+            Log.d(Tag, "Named subject: ${named.mediaIds.size} face matches, ${written.size} text matches")
             return SmartResult(hits)
         }
         val theirs = ranked.filter { it.mediaId in subject.mediaIds }
         val unknown = matches.filter { hit -> hit.mediaId !in subject.mediaIds && byMedia[hit.mediaId] == null }
-        Log.d(Tag, "“$query” is about ${subject.name ?: "person ${subject.id}"}: ${theirs.size} of theirs, " +
+        Log.d(Tag, "Subject matches: ${theirs.size}, " +
             "${unknown.size} without known faces, ${matches.size - unknown.size - matches.count { it.mediaId in subject.mediaIds }} of others dropped")
         return SmartResult(theirs + unknown, unnamedSubject = subject.takeIf { it.name == null })
     }
