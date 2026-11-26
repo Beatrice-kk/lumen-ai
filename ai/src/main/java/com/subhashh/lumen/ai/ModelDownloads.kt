@@ -4,19 +4,41 @@ import android.app.job.JobInfo
 import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
 import android.os.Build
+import android.os.PersistableBundle
+import android.os.SystemClock
+import android.provider.OpenableColumns
+import android.util.Log
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.workDataOf
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileNotFoundException
+import java.net.HttpURLConnection
+import java.net.URL
 
 /** A Smart Features part that downloads, updates and is removed on its own from Settings. */
 enum class ModelPack(val id: String, val label: String) {
@@ -32,8 +54,17 @@ sealed interface DownloadState {
     /** Scheduled; waiting for a network (Wi-Fi, if that's required). */
     data object Waiting : DownloadState
     /** [pack]'s files, [done] of [total] bytes; the rest of the queue follows. */
-    data class Running(val pack: ModelPack, val done: Long, val total: Long) : DownloadState
-    data class Failed(val pack: ModelPack, val message: String) : DownloadState
+    data class Running(val pack: ModelPack, val done: Long, val total: Long, val bytesPerSecond: Long = 0) : DownloadState
+    data class Failed(
+        val pack: ModelPack,
+        val message: String,
+        val retryScheduled: Boolean = false,
+        val kind: DownloadException.Kind? = null,
+        val httpStatus: Int? = null,
+        val timeout: Boolean = false,
+    ) : DownloadState
+    data class NetworkUnavailable(val pack: ModelPack) : DownloadState
+    data class DirectPaused(val pack: ModelPack) : DownloadState
 }
 
 /**
@@ -46,6 +77,17 @@ sealed interface DownloadState {
 object ModelDownloads {
     private val mutableState = MutableStateFlow<DownloadState>(DownloadState.Idle)
     val state: StateFlow<DownloadState> = mutableState.asStateFlow()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    internal val files = Mutex()
+    private var directTransfer: Job? = null
+    private var importing = false
+    private val mutableChanges = MutableStateFlow(0)
+    val changes: StateFlow<Int> = mutableChanges.asStateFlow()
+
+    internal fun filesChanged() {
+        mutableChanges.update { it + 1 }
+    }
 
     /** The tier chosen in Settings: the one downloads fetch. */
     fun model(context: Context) = ModelCatalog.byId(LumenAi.host.settings.searchModelId)
@@ -140,112 +182,237 @@ object ModelDownloads {
         AiState(context).modelQueue = packs.distinct().map { it.id }
     }
 
-    /**
-     * Adds [pack] to the queue and starts the transfer if it isn't going already. Must be called
-     * while Lumen is on screen: Android only accepts user-initiated jobs then.
-     */
+    /** Called from a visible activity for a user-initiated transfer. */
+    @Synchronized
     fun start(context: Context, pack: ModelPack, wifiOnly: Boolean) {
         setQueue(context, queue(context) + pack)
-        val s = state.value
-        if (s is DownloadState.Running || s is DownloadState.Waiting) return
-        schedule(context, wifiOnly)
+        if (importing || state.value is DownloadState.Running || state.value == DownloadState.Waiting) return
+        restart(context, wifiOnly)
     }
 
-    private fun schedule(context: Context, wifiOnly: Boolean) {
-        mutableState.value = DownloadState.Waiting
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val network = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .apply { if (wifiOnly) addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) }
-                .build()
-            val job = JobInfo.Builder(JobId, ComponentName(context, ModelDownloadJob::class.java))
-                .setUserInitiated(true)
-                .setRequiredNetwork(network)
-                .setEstimatedNetworkBytes(queue(context).sumOf { remainingBytes(context, it) }, 0)
-                .build()
-            val result = context.getSystemService(JobScheduler::class.java).schedule(job)
-            if (result != JobScheduler.RESULT_SUCCESS) {
-                mutableState.value = DownloadState.Failed(queue(context).firstOrNull() ?: ModelPack.Search, "Android didn't start the download")
-            }
-        } else {
-            val request = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
-                .setConstraints(
-                    Constraints.Builder()
-                        .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
-                        .build(),
-                )
-                .build()
-            WorkManager.getInstance(context).enqueueUniqueWork(WorkName, ExistingWorkPolicy.KEEP, request)
-        }
+    /** Applies a new constraint or transport to the existing queue, preserving partial files. */
+    @Synchronized
+    fun reconfigure(context: Context, wifiOnly: Boolean) {
+        if (importing || queue(context).isEmpty()) return
+        restart(context, wifiOnly)
     }
 
-    /** Android paused the job (network lost, heat); it reruns and resumes by itself. */
-    fun paused() {
-        mutableState.value = DownloadState.Waiting
-    }
-
-    /** Stops every download; parts stay on disk to resume from. */
-    fun cancel(context: Context) {
-        setQueue(context, emptyList())
-        stopTransfer(context)
-        mutableState.value = DownloadState.Idle
-    }
-
-    /**
-     * Takes [pack] out of the queue. If it was downloading, the transfer restarts for the rest
-     * (Lumen is on screen: the only time this is called).
-     */
-    fun cancel(context: Context, pack: ModelPack, wifiOnly: Boolean) {
-        val rest = queue(context) - pack
-        setQueue(context, rest)
-        val s = state.value
-        val current = s is DownloadState.Running && s.pack == pack
-        if (rest.isEmpty() || current) {
-            stopTransfer(context)
-            mutableState.value = DownloadState.Idle
-            if (rest.isNotEmpty()) schedule(context, wifiOnly)
-        } else if (s is DownloadState.Failed && s.pack == pack) {
-            mutableState.value = DownloadState.Idle
-        }
-    }
-
-    private fun stopTransfer(context: Context) {
+    private fun invalidate(context: Context): Long {
+        val settings = ModelDownloadSettings(context)
+        val generation = settings.generation + 1
+        settings.generation = generation
+        directTransfer?.cancel()
+        directTransfer = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             context.getSystemService(JobScheduler::class.java).cancel(JobId)
         } else {
             WorkManager.getInstance(context).cancelUniqueWork(WorkName)
         }
+        return generation
     }
 
-    /** Removes [pack]'s files, half-downloaded parts and what was found with them. */
-    fun delete(context: Context, pack: ModelPack, wifiOnly: Boolean) {
-        cancel(context, pack, wifiOnly)
-        // The background pass may be using these files; it restarts without them.
-        SmartIndex.cancel(context)
-        when (pack) {
-            ModelPack.Search -> {
-                ModelCatalog.all.forEach {
-                    it.dir(context).deleteRecursively()
-                    EmbeddingStore.delete(context, it)
+    private fun restart(context: Context, wifiOnly: Boolean) {
+        val generation = invalidate(context)
+        val app = context.applicationContext
+        val pack = queue(app).firstOrNull() ?: run {
+            mutableState.value = DownloadState.Idle
+            return
+        }
+        mutableState.value = DownloadState.Waiting
+        val settings = ModelDownloadSettings(app)
+        Log.i(ModelDownloader.Tag, "schedule generation=$generation direct=${settings.direct} wifiOnly=$wifiOnly source=${settings.source} pack=${pack.id}")
+        if (settings.direct) {
+            directTransfer = scope.launch {
+                val connectivity = app.getSystemService(ConnectivityManager::class.java)
+                val active = connectivity.activeNetwork
+                val caps = connectivity.getNetworkCapabilities(active)
+                if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true ||
+                    wifiOnly && !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                ) {
+                    update(app, generation) { mutableState.value = DownloadState.NetworkUnavailable(pack) }
+                    return@launch
                 }
-                FrameCache.clear(context)
+                runScheduled(app, generation, if (wifiOnly) active else null, automaticRetry = false) { _, _, _ -> }
             }
-            ModelPack.Text -> {
-                OcrModel.dir(context).deleteRecursively()
-                TextStore.delete(context)
+            return
+        }
+
+        val network = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .apply { if (wifiOnly) addTransportType(NetworkCapabilities.TRANSPORT_WIFI) }
+            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val job = JobInfo.Builder(JobId, ComponentName(app, ModelDownloadJob::class.java))
+                .setUserInitiated(true)
+                .setRequiredNetwork(network)
+                .setExtras(PersistableBundle().apply { putLong(GenerationKey, generation) })
+                .setEstimatedNetworkBytes(queue(app).sumOf { remainingBytes(app, it) }, 0)
+                .build()
+            val started = try {
+                app.getSystemService(JobScheduler::class.java).schedule(job) == JobScheduler.RESULT_SUCCESS
+            } catch (e: RuntimeException) {
+                Log.w(ModelDownloader.Tag, "schedule error=${e.javaClass.simpleName}")
+                false
             }
-            ModelPack.Faces -> {
-                FaceModel.dir(context).deleteRecursively()
-                FaceStore.delete(context)
-            }
-            ModelPack.Subtitles -> SpeechModel.dir(context).deleteRecursively()
-            ModelPack.Cutout -> {
-                CutoutModel.dir(context).deleteRecursively()
-                CutoutModel.gpuCache(context).deleteRecursively()
+            if (!started) mutableState.value = DownloadState.Failed(
+                pack, "Android didn't start the download", kind = DownloadException.Kind.Schedule,
+            )
+        } else {
+            val request = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
+                .setConstraints(Constraints.Builder().setRequiredNetworkRequest(
+                    network, if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED,
+                ).build())
+                .setInputData(workDataOf(GenerationKey to generation))
+                .build()
+            WorkManager.getInstance(app).enqueueUniqueWork(WorkName, ExistingWorkPolicy.REPLACE, request)
+        }
+    }
+
+    @Synchronized
+    fun stopDirect(context: Context) {
+        if (directTransfer?.isActive != true) return
+        invalidate(context)
+        val pack = queue(context).firstOrNull()
+        mutableState.value = if (pack == null) DownloadState.Idle else DownloadState.DirectPaused(pack)
+    }
+
+    internal fun current(context: Context, generation: Long): Boolean =
+        ModelDownloadSettings(context).generation == generation
+
+    @Synchronized
+    private fun update(context: Context, generation: Long, block: () -> Unit): Boolean {
+        if (!current(context, generation)) return false
+        block()
+        return true
+    }
+
+    internal fun paused(context: Context, generation: Long) {
+        update(context, generation) {
+            if (state.value !is DownloadState.Failed && queue(context).isNotEmpty()) {
+                mutableState.value = DownloadState.Waiting
             }
         }
-        SmartIndex.schedule(context)
     }
+
+    /** Stops every download; parts stay on disk to resume from. */
+    @Synchronized
+    fun cancel(context: Context) {
+        setQueue(context, emptyList())
+        invalidate(context)
+        mutableState.value = DownloadState.Idle
+    }
+
+    @Synchronized
+    fun cancel(context: Context, pack: ModelPack, wifiOnly: Boolean) {
+        val old = queue(context)
+        val rest = old - pack
+        setQueue(context, rest)
+        if (!importing && (old.firstOrNull() == pack || rest.isEmpty())) {
+            restart(context, wifiOnly)
+        }
+    }
+
+    /** Removes one pack. Serialize file changes with transfers, imports and repair. */
+    fun delete(context: Context, pack: ModelPack, wifiOnly: Boolean) {
+        val app = context.applicationContext
+        cancel(app, pack, wifiOnly)
+        scope.launch {
+            files.withLock {
+                withContext(Dispatchers.IO) {
+                    SmartIndex.cancel(app)
+                    when (pack) {
+                        ModelPack.Search -> {
+                            ModelCatalog.all.forEach {
+                                it.dir(app).deleteRecursively()
+                                EmbeddingStore.delete(app, it)
+                            }
+                            FrameCache.clear(app)
+                        }
+                        ModelPack.Text -> {
+                            OcrModel.dir(app).deleteRecursively()
+                            TextStore.delete(app)
+                        }
+                        ModelPack.Faces -> {
+                            FaceModel.dir(app).deleteRecursively()
+                            FaceStore.delete(app)
+                        }
+                        ModelPack.Subtitles -> SpeechModel.dir(app).deleteRecursively()
+                        ModelPack.Cutout -> {
+                            CutoutModel.dir(app).deleteRecursively()
+                            CutoutModel.gpuCache(app).deleteRecursively()
+                        }
+                    }
+                    SmartIndex.schedule(app)
+                }
+            }
+            filesChanged()
+        }
+    }
+
+    /** The caller holds temporary SAF read access to each URI. */
+    suspend fun importDocuments(context: Context, documents: List<Uri>, wifiOnly: Boolean): ModelImportResult =
+        withContext(Dispatchers.Main.immediate) {
+            val app = context.applicationContext
+            synchronized(this@ModelDownloads) {
+                check(!importing)
+                importing = true
+                invalidate(app)
+                mutableState.value = DownloadState.Idle
+            }
+            try {
+                files.withLock {
+                    withContext(Dispatchers.IO) {
+                        val catalog = downloadedFiles(app).flatMap { (pack, fileList, dir) ->
+                            fileList.map { ModelImporter.Target(pack, it, dir) }
+                        }
+                        val staging = File(app.noBackupFilesDir, "model-import-staging")
+                        // A killed process may leave its staging files behind. Only this lock's
+                        // import operation owns this directory.
+                        staging.listFiles()?.filter { it.isFile && it.name.endsWith(".tmp") }?.forEach(File::delete)
+                        val importer = ModelImporter(catalog, staging)
+                        val accepted = mutableSetOf<ModelImporter.Target>()
+                        val rejected = mutableListOf<ModelImportResult.Rejection>()
+                        val resolver = app.contentResolver
+                        for (uri in documents.distinct()) {
+                            var name = "?"
+                            try {
+                                name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                                    if (it.moveToFirst()) it.getString(0) else null
+                                } ?: throw FileNotFoundException()
+                                accepted += importer.import(name) { resolver.openInputStream(uri) ?: throw FileNotFoundException() }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                val problem = ModelImporter.problem(e)
+                                Log.i(ModelDownloader.Tag, "import rejected reason=$problem")
+                                rejected += ModelImportResult.Rejection(name.take(120), problem)
+                            }
+                        }
+                        val ready = accepted.filter { target ->
+                            when (target.pack) {
+                                ModelPack.Search -> ModelCatalog.all.any { it.dir(app) == target.directory && it.installed(app) }
+                                ModelPack.Faces -> FaceModel.ready(app)
+                                else -> usable(app, target.pack)
+                            }
+                        }.mapTo(mutableSetOf()) { it.pack }
+                        for (pack in ready) activate(app, pack)
+                        synchronized(this@ModelDownloads) {
+                            val satisfied = ready.filter { it != ModelPack.Search || model(app).installed(app) }
+                            setQueue(app, queue(app) - satisfied.toSet())
+                        }
+                        Log.i(ModelDownloader.Tag, "import accepted=${accepted.size} rejected=${rejected.size} ready=${ready.joinToString { it.id }}")
+                        ModelImportResult(accepted.size, rejected, ready)
+                    }
+                }
+            } finally {
+                synchronized(this@ModelDownloads) {
+                    importing = false
+                    filesChanged()
+                    if (queue(app).isNotEmpty()) restart(app, wifiOnly)
+                }
+            }
+        }
 
     private fun remaining(files: List<ModelFile>, dir: File): Long = files.sumOf { file ->
         if (File(dir, file.name).length() == file.bytes) 0L
@@ -258,69 +425,133 @@ object ModelDownloads {
         Triple(pack, total - remainingBytes(context, pack), total)
     }
 
-    /**
-     * Downloads the queue, one pack at a time, each taken off once complete. Returns null when
-     * done, else whether to retry later (false: a pack failed for good, the rest were fetched). Cancellation propagates, leaving `.part` files to
-     * resume from.
-     */
-    suspend fun run(context: Context, onProgress: (pack: ModelPack, done: Long, total: Long) -> Unit): Boolean? {
-        val token = HfTokenStore(context).token
-        var lastPercent = -1L
+    suspend fun run(context: Context, onProgress: (pack: ModelPack, done: Long, total: Long) -> Unit): Boolean? =
+        runScheduled(context, ModelDownloadSettings(context).generation, null, onProgress = onProgress)
+
+    /** One writer at a time. A stale worker cannot publish state or consume the new queue. */
+    internal suspend fun runScheduled(
+        context: Context,
+        generation: Long,
+        network: Network?,
+        automaticRetry: Boolean = true,
+        onTransferred: (Long) -> Unit = {},
+        onProgress: (pack: ModelPack, done: Long, total: Long) -> Unit,
+    ): Boolean? = withContext(Dispatchers.IO) {
+        files.withLock {
+            if (!current(context, generation)) return@withLock null
+            runQueue(context, generation, network, automaticRetry, onTransferred, onProgress)
+        }
+    }
+
+    private suspend fun runQueue(
+        context: Context,
+        generation: Long,
+        network: Network?,
+        automaticRetry: Boolean,
+        onTransferred: (Long) -> Unit,
+        onProgress: (ModelPack, Long, Long) -> Unit,
+    ): Boolean? {
+        val settings = ModelDownloadSettings(context)
+        val base = settings.base()
+        val token = if (settings.source == ModelDownloadSettings.Source.Official) HfTokenStore(context).token else null
+        val open: (URL) -> HttpURLConnection = { url ->
+            (if (network == null) url.openConnection() else network.openConnection(url)) as HttpURLConnection
+        }
+        Log.i(ModelDownloader.Tag, "run generation=$generation boundNetwork=${network != null} retry=$automaticRetry source=${settings.source}")
         var failed: DownloadState.Failed? = null
-        while (true) {
-            // Re-read each time: packs can be added or cancelled while one downloads.
+        var transferred = 0L
+        while (current(context, generation)) {
+            currentCoroutineContext().ensureActive()
             val pack = queue(context).firstOrNull() ?: break
             val part = part(context, pack)
             val total = part.files.sumOf { it.bytes }
+            var lastPercent = -1L
+            var bytesRead = 0L
+            var lastRead = 0L
+            var speed = 0L
+            var sampled = SystemClock.elapsedRealtime()
             val report = { done: Long, all: Long ->
-                mutableState.value = DownloadState.Running(pack, done, all)
-                // The notification only redraws when the percentage moves.
-                val percent = done * 100 / all.coerceAtLeast(1)
-                if (percent != lastPercent) {
-                    lastPercent = percent
-                    onProgress(pack, done, all)
+                val now = SystemClock.elapsedRealtime()
+                val elapsed = now - sampled
+                if (elapsed >= 500) {
+                    speed = (bytesRead - lastRead) * 1000 / elapsed
+                    lastRead = bytesRead
+                    sampled = now
                 }
+                if (update(context, generation) { mutableState.value = DownloadState.Running(pack, done, all, speed) }) {
+                    val percent = done * 100 / all.coerceAtLeast(1)
+                    if (percent != lastPercent) {
+                        lastPercent = percent
+                        onProgress(pack, done, all)
+                        onTransferred(transferred + bytesRead)
+                    }
+                }
+                Unit
             }
+            report(total - remaining(part.files, part.dir), total)
             try {
-                ModelDownloader(part.files, part.url, part.dir, token).run(0, total, report)
-            } catch (e: CancellationException) {
-                throw e
+                ModelDownloader(part.files, { file ->
+                    val path = URL(part.url(file)).path
+                    Log.i(ModelDownloader.Tag, "catalog source=${settings.source} path=$path")
+                    base + path
+                }, part.dir, token, open) { bytesRead += it }.run(0, total, report)
+                onTransferred(transferred + bytesRead)
             } catch (e: DownloadException) {
-                // A bad checksum is usually a flaky connection, so it's fetched again, but only a
-                // few times: one that never matches means the file itself is wrong.
-                val giveUp = e.checksum && AiState(context).checksumFailure(pack.id) >= MaxChecksumTries
-                if (e.retry && !giveUp) {
-                    mutableState.value = DownloadState.Waiting
-                    return true
-                }
-                // This pack can't be fetched (a checksum or disk problem): the rest still can.
-                failed = DownloadState.Failed(pack, e.message.orEmpty())
-                AiState(context).clearChecksumFailures()
-                setQueue(context, queue(context) - pack)
+                currentCoroutineContext().ensureActive()
+                var retry = false
+                if (!update(context, generation) {
+                    val giveUp = e.checksum && AiState(context).checksumFailure(pack.id) >= MaxChecksumTries
+                    retry = e.retry && !giveUp && automaticRetry
+                    val failure = DownloadState.Failed(pack, e.message.orEmpty(), retry, e.kind, e.status, e.timeout)
+                    failed = failure
+                    if (retry || !automaticRetry) {
+                        mutableState.value = failure
+                    } else {
+                        AiState(context).clearChecksumFailures()
+                        setQueue(context, queue(context) - pack)
+                    }
+                }) return null
+                if (retry || !automaticRetry) return retry
+                transferred += bytesRead
                 continue
             }
+
+            transferred += bytesRead
+            currentCoroutineContext().ensureActive()
+            if (!current(context, generation)) return null
             if (pack == ModelPack.Search) {
-                val model = model(context)
-                // Files a newer version no longer uses (Accurate's ONNX image model, before LiteRT);
-                // NPU files sit in folders. The standard image model stays until the NPU's
-                // has passed its check ([Npu.searchModel] removes it then).
-                val wanted = part.files.mapTo(HashSet()) { it.name.substringBefore('/') } + model.spec.visualFile
-                model.dir(context).listFiles()?.filter { it.name !in wanted }?.forEach { it.deleteRecursively() }
-                // Switching tiers: the old one (and its index) goes once the new one is complete.
-                ModelCatalog.all.filter { it != model }.forEach {
-                    it.dir(context).deleteRecursively()
-                    EmbeddingStore.delete(context, it)
+                val completed = ModelCatalog.all.firstOrNull { it.dir(context) == part.dir }
+                // Tiers can be switched while a transfer finishes. Only replace the old one if
+                // the new files still represent the tier the user requested.
+                if (completed != null && completed == model(context)) {
+                    val wanted = part.files.mapTo(HashSet()) { it.name.substringBefore('/') } + completed.spec.visualFile
+                    part.dir.listFiles()?.filter { it.name !in wanted }?.forEach { it.deleteRecursively() }
+                    ModelCatalog.all.filter { it != completed }.forEach {
+                        it.dir(context).deleteRecursively()
+                        EmbeddingStore.delete(context, it)
+                    }
                 }
             }
-            AiState(context).clearChecksumFailures()
-            setQueue(context, queue(context) - pack)
-            if (pack == ModelPack.Cutout) Cutout.prepare(context)
-            if (pack != ModelPack.Subtitles && pack != ModelPack.Cutout) SmartIndex.startNow(context)
+            if (!update(context, generation) {
+                AiState(context).clearChecksumFailures()
+                setQueue(context, queue(context) - pack)
+            }) return null
+            filesChanged()
+            activate(context, pack)
         }
-        mutableState.value = failed ?: DownloadState.Idle
+        update(context, generation) { mutableState.value = failed ?: DownloadState.Idle }
         return if (failed != null) false else null
     }
 
+    private fun activate(context: Context, pack: ModelPack) {
+        when (pack) {
+            ModelPack.Cutout -> Cutout.prepare(context)
+            ModelPack.Subtitles -> Unit
+            else -> SmartIndex.startNow(context)
+        }
+    }
+
+    internal const val GenerationKey = "lumen_model_generation"
     private const val JobId = 4201
     private const val MaxChecksumTries = 3
     private const val WorkName = "model-download"
