@@ -39,6 +39,40 @@ class FaceGroupingTest {
     }
 
     @Test
+    fun manuallyRejectedPersonCannotReacquireTheSameFace() {
+        val vector = FloatArray(dim).apply { this[0] = 1f }
+        val faces = set(listOf(vector, vector))
+        faces.person[0] = 42L
+        faces.notPerson[1] = 42L
+        val result = assignFaces(faces, rules, wake = null)
+        assertTrue(result.joins.isEmpty())
+        assertEquals(0L, faces.person[1])
+    }
+
+    @Test
+    fun aStrongPairFromOnePhotoDoesNotCreateAPerson() {
+        val vector = FloatArray(dim).apply { this[0] = 1f }
+        val faces = set(listOf(vector, vector), media = longArrayOf(1L, 1L))
+        val result = assignFaces(faces, rules, wake = null)
+        assertTrue(result.newPeople.isEmpty())
+    }
+
+    @Test
+    fun aPeripheralFaceCannotOverrideTheCentreGuard() {
+        val edge = FloatArray(dim).apply { this[0] = 1f }
+        val bulk = FloatArray(dim).apply { this[1] = 1f }
+        val probe = FloatArray(dim).apply {
+            this[0] = 0.8f
+            this[1] = -0.6f
+        }
+        val faces = set(listOf(edge, bulk, bulk, probe))
+        for (index in 0..2) faces.person[index] = 42L
+        val result = assignFaces(faces, rules, wake = null)
+        assertTrue(result.joins.isEmpty())
+        assertEquals(0L, faces.person[3])
+    }
+
+    @Test
     fun aFullRunDecidesExactlyAsBefore() {
         val r = Random(11)
         val data = faces(r, people = 30, perPerson = 1..9, noise = 0.12f)
