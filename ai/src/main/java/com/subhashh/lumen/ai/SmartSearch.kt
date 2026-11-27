@@ -21,6 +21,9 @@ data class SmartResult(
     val unnamedSubject: Person? = null,
 )
 
+/** The original answer and the raw visual matches from the same model query. */
+data class SmartSourceResult(val combined: SmartResult, val visualHits: List<SmartHit>)
+
 /**
  * Searching by meaning: the query goes through the model's text half (tens of ms) and is
  * compared with every indexed photo and video frame (a flat scan; a few ms per thousand). A
@@ -56,22 +59,28 @@ object SmartSearch {
      * Best matches first; empty when nothing clears the bar; null when Smart Search isn't set up.
      * Faces sharpen it ([withFaces]) when they're downloaded.
      */
-    suspend fun search(context: Context, query: String): SmartResult? = withContext(Dispatchers.Default) {
-        val installed = ModelDownloads.installed(context) ?: return@withContext null
-        lock.withLock {
-            val start = SystemClock.elapsedRealtime()
-            val all = ready(context, installed)
-            val loaded = SystemClock.elapsedRealtime()
-            if (all.size == 0) return@withContext SmartResult(emptyList())
-            val q = embedder!!.embedText(query)
-            val embedded = SystemClock.elapsedRealtime()
-            val ranked = scored(all, q)
-            val result = withFaces(context, all, query, ranked, cutoff(ranked))
-            Log.d(Tag, "${result.hits.size} hits; ready ${loaded - start} ms, text ${embedded - loaded} ms, " +
-                "scan ${SystemClock.elapsedRealtime() - embedded} ms over ${all.size} vectors")
-            result
+    suspend fun search(context: Context, query: String): SmartResult? =
+        searchSources(context, query)?.combined
+
+    /** A single text embedding and vector scan, with optional refinement for named subjects. */
+    suspend fun searchSources(context: Context, query: String, refineSubjects: Boolean = true): SmartSourceResult? =
+        withContext(Dispatchers.Default) {
+            val installed = ModelDownloads.installed(context) ?: return@withContext null
+            lock.withLock {
+                val start = SystemClock.elapsedRealtime()
+                val all = ready(context, installed)
+                val loaded = SystemClock.elapsedRealtime()
+                if (all.size == 0) return@withContext SmartSourceResult(SmartResult(emptyList()), emptyList())
+                val q = embedder!!.embedText(query)
+                val embedded = SystemClock.elapsedRealtime()
+                val ranked = scored(all, q)
+                val visual = cutoff(ranked)
+                val result = if (refineSubjects) withFaces(context, all, query, ranked, visual) else SmartResult(visual)
+                Log.d(Tag, "${result.hits.size} hits; ready ${loaded - start} ms, text ${embedded - loaded} ms, " +
+                    "scan ${SystemClock.elapsedRealtime() - embedded} ms over ${all.size} vectors")
+                SmartSourceResult(result, visual)
+            }
         }
-    }
 
     /**
      * Who a search is about, from faces. The model knows famous people from the web but not
