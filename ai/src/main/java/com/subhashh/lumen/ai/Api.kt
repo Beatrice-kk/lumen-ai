@@ -162,8 +162,13 @@ object Models {
 
     fun cancel(context: Context, feature: ModelPack, wifiOnly: Boolean = true) = ModelDownloads.cancel(context, feature, wifiOnly)
 
-    /** Deletes [feature]'s models and what it found (removing Faces deletes people and their names). */
-    fun remove(context: Context, feature: ModelPack, wifiOnly: Boolean = true) = ModelDownloads.delete(context, feature, wifiOnly)
+    /**
+     * Deletes [feature]'s models, and what it found (removing Faces deletes people and their
+     * names) unless [keepData]: then the index, words or people stay, unused, until the feature
+     * is downloaded again.
+     */
+    fun remove(context: Context, feature: ModelPack, wifiOnly: Boolean = true, keepData: Boolean = false) =
+        ModelDownloads.delete(context, feature, wifiOnly, keepData)
 
     /**
      * On a phone whose NPU Lumen AI can use: fetches the NPU's files for features already

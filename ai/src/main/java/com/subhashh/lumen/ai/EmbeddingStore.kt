@@ -16,7 +16,7 @@ import java.nio.ByteOrder
  */
 @LumenAiEngine
 class EmbeddingStore private constructor(context: Context, private val model: AiModel) :
-    SQLiteOpenHelper(context, file(context, model).path, null, 1) {
+    SQLiteOpenHelper(context, file(context, model).path, null, model.vectors) {
 
     init {
         setWriteAheadLoggingEnabled(true)
@@ -34,7 +34,15 @@ class EmbeddingStore private constructor(context: Context, private val model: Ai
         db.execSQL("CREATE INDEX vectors_media ON vectors (media_id)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    /** Made by other weights of this model ([AiModel.vectors]): nothing in it can be compared any more. */
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = empty(db)
+
+    override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = empty(db)
+
+    private fun empty(db: SQLiteDatabase) {
+        db.execSQL("DELETE FROM vectors")
+        db.execSQL("DELETE FROM items")
+    }
 
     /** Item id → the `modified` it was indexed at. */
     fun indexed(): Map<Long, Long> = HashMap<Long, Long>().apply {
@@ -188,7 +196,7 @@ class EmbeddingStore private constructor(context: Context, private val model: Ai
         fun of(context: Context, model: AiModel): EmbeddingStore =
             open.getOrPut(model.id) { EmbeddingStore(context.applicationContext, model) }
 
-        /** Drops a model's index: when it's removed or replaced by another tier. */
+        /** Drops a model's index: when it's removed without keeping what it found. */
         @Synchronized
         fun delete(context: Context, model: AiModel) {
             open.remove(model.id)?.close()

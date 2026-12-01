@@ -19,6 +19,11 @@ data class AiModel(
     val files: List<ModelFile>,
     /** How to run it once downloaded. */
     val spec: OnnxSpec,
+    /**
+     * Raise when new weights give vectors the old ones can't be compared with: an index kept
+     * from before (its model removed, or another tier in use) is then emptied, not searched.
+     */
+    val vectors: Int = 1,
 ) {
     val bytes: Long get() = files.sumOf { it.bytes }
 

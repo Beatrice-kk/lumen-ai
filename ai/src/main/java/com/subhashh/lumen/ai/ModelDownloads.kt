@@ -220,8 +220,13 @@ object ModelDownloads {
         }
     }
 
-    /** Removes [pack]'s files, half-downloaded parts and what was found with them. */
-    fun delete(context: Context, pack: ModelPack, wifiOnly: Boolean) {
+    /**
+     * Removes [pack]'s files and half-downloaded parts, and what was found with them unless
+     * [keepData]: the search index, the words read, or people and their names then stay on the
+     * phone, unused, and are picked up again when the pack is downloaded (only what changed in
+     * the library since is indexed).
+     */
+    fun delete(context: Context, pack: ModelPack, wifiOnly: Boolean, keepData: Boolean = false) {
         cancel(context, pack, wifiOnly)
         // The background pass may be using these files; it restarts without them.
         SmartIndex.cancel(context)
@@ -229,17 +234,17 @@ object ModelDownloads {
             ModelPack.Search -> {
                 ModelCatalog.all.forEach {
                     it.dir(context).deleteRecursively()
-                    EmbeddingStore.delete(context, it)
+                    if (!keepData) EmbeddingStore.delete(context, it)
                 }
                 FrameCache.clear(context)
             }
             ModelPack.Text -> {
                 OcrModel.dir(context).deleteRecursively()
-                TextStore.delete(context)
+                if (!keepData) TextStore.delete(context)
             }
             ModelPack.Faces -> {
                 FaceModel.dir(context).deleteRecursively()
-                FaceStore.delete(context)
+                if (!keepData) FaceStore.delete(context)
             }
             ModelPack.Subtitles -> SpeechModel.dir(context).deleteRecursively()
             ModelPack.Cutout -> {
@@ -313,11 +318,10 @@ object ModelDownloads {
                 // has passed its check ([Npu.searchModel] removes it then).
                 val wanted = part.files.mapTo(HashSet()) { it.name.substringBefore('/') } + model.spec.visualFile
                 model.dir(context).listFiles()?.filter { it.name !in wanted }?.forEach { it.deleteRecursively() }
-                // Switching tiers: the old one (and its index) goes once the new one is complete.
-                ModelCatalog.all.filter { it != model }.forEach {
-                    it.dir(context).deleteRecursively()
-                    EmbeddingStore.delete(context, it)
-                }
+                // Switching tiers: the old one's files go once the new one is complete. Its index
+                // stays (one file per model), so switching back needs only what changed since;
+                // Settings → Storage offers to remove it.
+                ModelCatalog.all.filter { it != model }.forEach { it.dir(context).deleteRecursively() }
             }
             AiState(context).clearChecksumFailures()
             setQueue(context, queue(context) - pack)
