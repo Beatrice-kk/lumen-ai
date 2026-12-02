@@ -133,6 +133,22 @@ object Cutout {
         }
     }
 
+    /** Every subject's mask (0–1), [side] pixels square, over a photo stretched to that square. */
+    class Mask(val values: FloatArray, val side: Int)
+
+    /**
+     * Every subject in [photo] (upright, any size) as one mask, for the photo editor's Subject and
+     * Background masks. Null without the model, or if it fails. The model stays loaded a little
+     * afterwards, as after the viewer ([release]).
+     */
+    suspend fun subjects(context: Context, photo: Bitmap): Mask? = withContext(Dispatchers.Default) {
+        if (!available(context)) return@withContext null
+        releasing?.cancel()
+        val mask = lock.withLock { runCatching { mask(context, photo) }.onFailure { Log.w(Tag, "subjects failed", it) }.getOrNull() }
+        release()
+        mask?.let { Mask(it, sideOf(it)) }
+    }
+
     private suspend fun masked(context: Context, item: MediaRef, photo: Bitmap): FloatArray? =
         lock.withLock { runCatching { mask(context, photo) }.onFailure { Log.w(Tag, "cutout failed", it) }.getOrNull() }
             ?.also { masks.put(key(item), it) }
