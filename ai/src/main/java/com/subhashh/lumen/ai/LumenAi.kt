@@ -85,8 +85,10 @@ object LumenAi {
     /**
      * For an app that kept the download queue and video-text version itself before using the
      * library: hands them over once, so nothing is lost or redone. Later calls do nothing.
+     * Pass null for [textVideoVersion] if the app never recorded one: a made-up value would decide
+     * whether a restored text index keeps its video text.
      */
-    fun adoptState(context: Context, modelQueue: List<String>, textVideoVersion: Int) =
+    fun adoptState(context: Context, modelQueue: List<String>, textVideoVersion: Int?) =
         AiState.adopt(context, modelQueue, textVideoVersion)
 }
 
@@ -229,10 +231,12 @@ internal class AiState(context: Context) {
 
     fun clearChecksumFailures() = prefs.edit { remove(KeyChecksumFailures) }
 
-    /** Version of the video text pass that last ran; a newer one re-reads videos once. */
-    var textVideoVersion: Int
-        get() = prefs.getInt(KeyTextVideoVersion, 1)
-        set(value) = prefs.edit { putInt(KeyTextVideoVersion, value) }
+    /**
+     * Version of the video text pass that last ran, as kept here before 0.1.8; null if never set.
+     * Only read once, to move it into [TextStore.videoVersion], which travels with the text.
+     */
+    val legacyTextVideoVersion: Int?
+        get() = if (prefs.contains(KeyTextVideoVersion)) prefs.getInt(KeyTextVideoVersion, 1) else null
 
     /** What last ran [pack]'s main model: "NPU", "GPU" or "CPU"; null before it first ran. */
     fun processor(pack: ModelPack): String? = prefs.getString(KeyProcessor + pack.id, null)
@@ -249,12 +253,12 @@ internal class AiState(context: Context) {
          * One-time hand-over for an app that kept this state itself before using the library,
          * so a queued download or a finished video re-read isn't lost. Does nothing once set.
          */
-        fun adopt(context: Context, modelQueue: List<String>, textVideoVersion: Int) {
+        fun adopt(context: Context, modelQueue: List<String>, textVideoVersion: Int?) {
             val prefs = context.getSharedPreferences("lumen_ai", Context.MODE_PRIVATE)
             if (prefs.getBoolean("adopted", false)) return
             prefs.edit {
                 putString(KeyModelQueue, modelQueue.joinToString(","))
-                putInt(KeyTextVideoVersion, textVideoVersion)
+                if (textVideoVersion != null) putInt(KeyTextVideoVersion, textVideoVersion)
                 putBoolean("adopted", true)
             }
         }

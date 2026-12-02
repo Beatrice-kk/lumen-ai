@@ -12,7 +12,7 @@ import java.io.File
  * Same lifecycle as [EmbeddingStore]: app-private, not backed up, rebuilt if lost.
  */
 @LumenAiEngine
-class TextStore private constructor(context: Context) : SQLiteOpenHelper(context, file(context).path, null, 2) {
+class TextStore private constructor(context: Context) : SQLiteOpenHelper(context, file(context).path, null, 3) {
 
     init {
         setWriteAheadLoggingEnabled(true)
@@ -23,11 +23,41 @@ class TextStore private constructor(context: Context) : SQLiteOpenHelper(context
         db.execSQL("CREATE TABLE items (media_id INTEGER PRIMARY KEY, modified INTEGER NOT NULL)")
         db.execSQL("CREATE VIRTUAL TABLE texts USING fts4(body, tokenize=unicode61 \"remove_diacritics=2\")")
         createLines(db)
+        createMeta(db)
+        // A new store has no video text yet: nothing in it predates the current way of reading.
+        setMeta(db, KeyVideoVersion, TextVideoVersion)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createLines(db)
+        // The video version stays unset here: TextIndexer moves it over from the old preference.
+        if (oldVersion < 3) createMeta(db)
     }
+
+    /**
+     * Facts about the stored text itself, kept in the same file so they travel with it (a backup
+     * restored on another phone or after clearing data). Added in version 3.
+     */
+    private fun createMeta(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
+    }
+
+    private fun setMeta(db: SQLiteDatabase, key: String, value: Int) {
+        db.insertWithOnConflict("meta", null, ContentValues().apply { put("key", key); put("value", value) }, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /**
+     * Which version of the video text pass ([TextVideoVersion]) the stored video text
+     * came from; null in a store from before this was kept here.
+     */
+    var videoVersion: Int?
+        get() = readableDatabase.rawQuery("SELECT value FROM meta WHERE key = ?", arrayOf(KeyVideoVersion)).use {
+            if (it.moveToFirst()) it.getInt(0) else null
+        }
+        set(value) {
+            if (value == null) writableDatabase.delete("meta", "key = ?", arrayOf(KeyVideoVersion))
+            else setMeta(writableDatabase, KeyVideoVersion, value)
+        }
 
     /**
      * Where each line of a photo's text is, for Live Text: [LiveText.encode]d lines in pixels of
@@ -180,6 +210,8 @@ class TextStore private constructor(context: Context) : SQLiteOpenHelper(context
     }
 
     companion object {
+        private const val KeyVideoVersion = "video_version"
+
         @Volatile
         private var open: TextStore? = null
 
