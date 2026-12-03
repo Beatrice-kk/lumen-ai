@@ -14,7 +14,7 @@ import java.io.FileNotFoundException
 /** Installs locally selected model files using the same catalog as model downloads. */
 @LumenAiEngine
 object ModelImports {
-    enum class Error { UnknownFile, SizeMismatch, ChecksumMismatch, Archive, DuplicateFile, ReadOrWrite, RollbackFailed }
+    enum class Error { UnknownFile, SizeMismatch, ChecksumMismatch, Archive, DuplicateFile, InsufficientSpace, ReadOrWrite, RollbackFailed }
 
     data class Rejection(val name: String, val error: Error)
 
@@ -49,8 +49,9 @@ object ModelImports {
             val targets = ModelDownloads.downloadedFiles(app).flatMap { (pack, files, dir) ->
                 files.map { ModelImporter.Target(pack, it, dir) }
             }
+            val generations = ModelDownloads.packGenerations()
             val staging = File(app.noBackupFilesDir, "model-import-staging")
-            val outcome = ModelImporter(targets, staging).import(inputs)
+            val outcome = ModelImporter(targets, staging).import(inputs) { selected -> ModelDownloads.lockUnchanged(selected.map { it.pack }, generations) }
             finishImport(
                 outcome,
                 isReady = { target ->

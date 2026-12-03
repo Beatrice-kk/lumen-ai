@@ -25,6 +25,7 @@ class ModelDownloader(
     private val url: (ModelFile) -> String,
     private val dir: File,
     private val token: String?,
+    private val publish: (File, File) -> Boolean = { from, to -> from.renameTo(to) },
 ) {
 
     /** [base] and [total] place these files' progress within a larger download. */
@@ -42,7 +43,7 @@ class ModelDownloader(
                     part.delete()
                     throw DownloadException("${file.name} didn't match its checksum", retry = true, checksum = true)
                 }
-                if (!part.renameTo(dest)) throw DownloadException("Couldn't save ${file.name}", retry = false)
+                if (!publish(part, dest)) throw DownloadException("Couldn't save ${file.name}", retry = false)
             }
             finished += file.bytes
             onProgress(finished, total)

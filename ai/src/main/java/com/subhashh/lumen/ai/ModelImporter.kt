@@ -41,7 +41,7 @@ internal class ModelImporter(
     private val modelBytes = models.distinctBy { it.destination }.sumOf { it.file.bytes }
     private val archiveLimit = modelBytes + modelBytes / 100 + (1L shl 20)
 
-    suspend fun import(documents: List<Document>): Outcome {
+    suspend fun import(documents: List<Document>, lock: (List<Target>) -> (() -> Unit) = { {} }): Outcome {
         if (documents.isEmpty()) return Outcome(emptyList())
         val staged = mutableListOf<Staged>()
         val destinations = mutableSetOf<File>()
@@ -61,7 +61,8 @@ internal class ModelImporter(
                     document.open().use { record(stage(it, candidates), staged, destinations) }
                 }
             }
-            publish(staged)
+            val unlock = lock(staged.map { it.target })
+            try { publish(staged) } finally { unlock() }
             return Outcome(staged.map { it.target })
         } catch (e: IOException) {
             return rejected(name, when (e) {
@@ -140,6 +141,8 @@ internal class ModelImporter(
             copy(input, archive, archiveLimit, Error.Archive)
             ZipFile(archive).use { zip ->
                 if (zip.size() !in 1..MaxEntries) throw Invalid(Error.Archive)
+                val required = zip.entries().asSequence().filterNot { it.isDirectory }.sumOf { it.size.coerceAtLeast(0) }
+                if (temporaryDirectory.usableSpace < required) throw Invalid(Error.InsufficientSpace)
                 val before = staged.size
                 val paths = mutableSetOf<String>()
                 val entries = zip.entries()
@@ -207,6 +210,7 @@ internal class ModelImporter(
                 if (length < 0) break
                 bytes += length
                 if (bytes > limit) throw Invalid(problem)
+                if (temporaryDirectory.usableSpace < length) throw Invalid(Error.InsufficientSpace)
                 output.write(buffer, 0, length)
                 observe(buffer, length)
             }
@@ -216,7 +220,7 @@ internal class ModelImporter(
 
     companion object {
         private const val MaxEntries = 128
-        private val stagingName = Regex("model-(?:archive-)?[0-9]+\\.tmp")
+        private val stagingName = Regex("model-(?:archive-)?[^/]+\\.tmp")
 
         internal fun safePath(name: String): Boolean =
             name.length in 1..512 && name.none { it == '\\' || it == ':' || it.isISOControl() } &&
