@@ -100,11 +100,16 @@ internal class ModelImporter(
                 Files.createDirectories(directory.toPath())
                 val backup = if (destination.exists()) {
                     if (!destination.isFile) throw IOException("Model destination must be a file")
-                    // Keep the old bytes on the same filesystem without copying the model.
-                    Files.createLink(
-                        File(temporaryDirectory, "${model.file.name}.backup").toPath(),
-                        destination.toPath(),
-                    ).toFile()
+                    // Android filesystems can forbid hard links even within app-private storage.
+                    if (temporaryDirectory.usableSpace < destination.length()) throw Invalid(Error.InsufficientSpace)
+                    val backup = File(temporaryDirectory, "${model.file.name}.backup")
+                    try {
+                        Files.copy(destination.toPath(), backup.toPath())
+                        backup
+                    } catch (failure: Exception) {
+                        backup.delete()
+                        throw failure
+                    }
                 } else null
                 prepared += Change(model, backup)
             }
